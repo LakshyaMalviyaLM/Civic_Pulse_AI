@@ -1963,6 +1963,15 @@ function render() {
       : "No valid Closed durations";
   }
 
+  const navQueueBadge = byId("nav-queue-badge");
+  if (navQueueBadge) {
+    navQueueBadge.hidden = q.unresolvedCount <= 0;
+    navQueueBadge.textContent = numbers.format(q.unresolvedCount);
+  }
+
+  const stats = boroughMetrics(visible);
+  updateKpiExtras(visible, q, stats, meanHours, medianHours);
+
   const evidenceBar = byId("active-evidence");
   const evidenceText = byId("evidence-text");
   if (evidenceBar && evidenceText) {
@@ -1979,7 +1988,6 @@ function render() {
     }
   }
 
-  const stats = boroughMetrics(visible);
   const limits = buildComparisonLimits(
     requests.length ? datasetWin : win,
     win,
@@ -2223,8 +2231,172 @@ async function openSample() {
   }
 }
 
+function renderSparkline(targetId, values, strokeColor) {
+  const el = byId(targetId);
+  if (!el) return;
+  const nums = (values || []).filter(Number.isFinite);
+  if (nums.length < 2) {
+    el.replaceChildren();
+    return;
+  }
+  const w = 74;
+  const h = 26;
+  const pad = 3;
+  const min = Math.min(...nums);
+  const max = Math.max(...nums);
+  const span = max - min || 1;
+  const points = nums.map((val, idx) => {
+    const x = pad + (idx / (nums.length - 1)) * (w - pad * 2);
+    const y = h - pad - ((val - min) / span) * (h - pad * 2);
+    return `${x.toFixed(1)},${y.toFixed(1)}`;
+  }).join(" ");
+
+  const svgNs = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(svgNs, "svg");
+  svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+  const poly = document.createElementNS(svgNs, "polyline");
+  poly.setAttribute("fill", "none");
+  poly.setAttribute("stroke", strokeColor);
+  poly.setAttribute("stroke-width", "1.8");
+  poly.setAttribute("stroke-linecap", "round");
+  poly.setAttribute("stroke-linejoin", "round");
+  poly.setAttribute("points", points);
+  svg.append(poly);
+  el.replaceChildren(svg);
+}
+
+function updateKpiExtras(visible, q, stats, meanHours, medianHours) {
+  const namedBoroughs = stats.filter(b => b.borough !== "UNSPECIFIED" && b.totalCount > 0).length;
+  const pillTotal = byId("kpi-pill-total");
+  if (pillTotal) {
+    pillTotal.textContent = namedBoroughs ? `${namedBoroughs} ${plural(namedBoroughs, "Borough")}` : "0 Boroughs";
+  }
+
+  const pillUnresolved = byId("kpi-pill-unresolved");
+  if (pillUnresolved) {
+    const pct = visible.length ? ((q.unresolvedCount / visible.length) * 100).toFixed(1) : "0.0";
+    pillUnresolved.textContent = `${pct}% Open`;
+  }
+
+  const pillMean = byId("kpi-pill-mean");
+  if (pillMean) {
+    const skew = Number.isFinite(meanHours) && Number.isFinite(medianHours) && medianHours > 0
+      ? meanHours / medianHours
+      : null;
+    pillMean.textContent = skew !== null && skew >= 2 ? "Tail Skew" : (q.validClosedCount ? "Valid Closed" : "No Data");
+  }
+
+  const pillMedian = byId("kpi-pill-median");
+  if (pillMedian) {
+    pillMedian.textContent = q.validClosedCount ? "50th Pct" : "No Data";
+  }
+
+  // Deterministic sparklines derived strictly from visible daily/borough slices
+  const daySeries = daily(visible).slice(-12);
+  const dailyTotals = daySeries.map(([, c]) => c);
+  renderSparkline("kpi-spark-total", dailyTotals, "var(--accent)");
+
+  const dailyOpen = daySeries.map(([day]) =>
+    visible.filter(r => r.day === day && r.isUnresolved).length
+  );
+  renderSparkline("kpi-spark-unresolved", dailyOpen, "var(--danger)");
+
+  const dailyMean = daySeries.map(([day]) => {
+    const closed = visible.filter(r => r.day === day && !r.isUnresolved && Number.isFinite(r.elapsed));
+    if (!closed.length) return null;
+    return closed.reduce((s, r) => s + r.elapsed, 0) / closed.length;
+  }).filter(Number.isFinite);
+  renderSparkline("kpi-spark-mean", dailyMean, "var(--warning)");
+
+  const dailyMedian = daySeries.map(([day]) => {
+    const vals = visible
+      .filter(r => r.day === day && !r.isUnresolved && Number.isFinite(r.elapsed))
+      .map(r => r.elapsed)
+      .sort((a, b) => a - b);
+    if (!vals.length) return null;
+    const mid = Math.floor(vals.length / 2);
+    return vals.length % 2 ? vals[mid] : (vals[mid - 1] + vals[mid]) / 2;
+  }).filter(Number.isFinite);
+  renderSparkline("kpi-spark-median", dailyMedian, "var(--success)");
+}
+
+function applyTheme(theme) {
+  const next = theme === "dark" ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", next);
+  try {
+    localStorage.setItem("civic-pulse-theme", next);
+  } catch {
+    // Ignore storage errors
+  }
+  const tip = next === "dark" ? "Switch to Light Mode" : "Switch to Dark Mode";
+  for (const id of ["theme-toggle", "theme-toggle-top"]) {
+    const btn = byId(id);
+    if (btn) {
+      btn.setAttribute("aria-label", tip);
+      btn.setAttribute("title", tip);
+    }
+  }
+}
+
+function initThemeAndSidebar() {
+  const current = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+  applyTheme(current);
+  const toggleTheme = () => {
+    const active = document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+    applyTheme(active === "dark" ? "light" : "dark");
+  };
+  byId("theme-toggle")?.addEventListener("click", toggleTheme);
+  byId("theme-toggle-top")?.addEventListener("click", toggleTheme);
+
+  const shell = document.querySelector(".app-shell");
+  const sidebar = byId("sidebar");
+  const backdrop = byId("sidebar-backdrop");
+  const mobileBtn = byId("mobile-menu-btn");
+
+  if (shell && sidebar && typeof window !== "undefined" && typeof window.matchMedia === "function") {
+    const hoverQuery = window.matchMedia("(min-width: 961px) and (hover: hover)");
+    sidebar.addEventListener("mouseenter", () => {
+      if (hoverQuery.matches) shell.classList.add("is-sidebar-hovered");
+    });
+    sidebar.addEventListener("mouseleave", () => {
+      shell.classList.remove("is-sidebar-hovered");
+    });
+  }
+
+  const closeDrawer = () => {
+    if (!shell) return;
+    shell.classList.remove("is-mobile-drawer-open");
+    if (backdrop) backdrop.hidden = true;
+    if (mobileBtn) mobileBtn.setAttribute("aria-expanded", "false");
+  };
+
+  const openDrawer = () => {
+    if (!shell) return;
+    shell.classList.add("is-mobile-drawer-open");
+    if (backdrop) backdrop.hidden = false;
+    if (mobileBtn) mobileBtn.setAttribute("aria-expanded", "true");
+  };
+
+  mobileBtn?.addEventListener("click", () => {
+    if (shell?.classList.contains("is-mobile-drawer-open")) closeDrawer();
+    else openDrawer();
+  });
+  backdrop?.addEventListener("click", closeDrawer);
+  sidebar?.querySelectorAll(".side-nav a").forEach(link => {
+    link.addEventListener("click", closeDrawer);
+  });
+  if (typeof document !== "undefined") {
+    document.addEventListener("keydown", event => {
+      if (event.key === "Escape" && shell?.classList.contains("is-mobile-drawer-open")) {
+        closeDrawer();
+      }
+    });
+  }
+}
+
 byId("prev").disabled = true;
 byId("next").disabled = true;
+initThemeAndSidebar();
 initInvestigationStarters();
 openSample();
 if (typeof window !== "undefined") {
